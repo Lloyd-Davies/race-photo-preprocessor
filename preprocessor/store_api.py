@@ -286,6 +286,15 @@ class ConnectionResult:
     stats: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class PhotoUploadStatus:
+    photo_id: str
+    record_exists: bool
+    proof_file_exists: bool
+    original_file_exists: bool
+    state: str | None = None
+
+
 def test_connection(base_url: str, token: str) -> ConnectionResult:
     """Verify URL + admin credential using session login flow when available."""
     if not base_url or not token:
@@ -368,6 +377,62 @@ def get_uploaded_photo_ids_strict(base_url: str, token: str, event_id: int) -> s
         data = resp.json()
     values = data.get("photo_ids", []) if isinstance(data, dict) else []
     return {str(photo_id) for photo_id in values}
+
+
+def get_photo_upload_statuses(
+    base_url: str,
+    token: str,
+    event_id: int,
+    photo_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict[str, PhotoUploadStatus]:
+    """Return kind-aware upload status for event photos.
+
+    When *photo_ids* is None, the server returns all photo records for the
+    event. When IDs are supplied, every requested ID is returned, including
+    IDs with no server record.
+    """
+    params = None
+    if photo_ids is not None:
+        params = [("photo_ids", str(photo_id)) for photo_id in dict.fromkeys(photo_ids)]
+
+    with httpx.Client(timeout=30.0) as client:
+        ctx = _authenticate(client, base_url, token)
+        resp = _request_authed(
+            client,
+            base_url,
+            ctx,
+            "GET",
+            f"/api/admin/events/{event_id}/photos/upload_status",
+            params=params,
+        )
+        data = resp.json()
+
+    rows = data.get("photos", []) if isinstance(data, dict) else []
+    statuses: dict[str, PhotoUploadStatus] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        photo_id = str(row.get("photo_id", "") or "")
+        if not photo_id:
+            continue
+        statuses[photo_id] = PhotoUploadStatus(
+            photo_id=photo_id,
+            record_exists=bool(row.get("record_exists")),
+            proof_file_exists=bool(row.get("proof_file_exists")),
+            original_file_exists=bool(row.get("original_file_exists")),
+            state=str(row["state"]) if row.get("state") is not None else None,
+        )
+    return statuses
+
+
+def upload_status_has_kind(status: PhotoUploadStatus | None, kind: str) -> bool:
+    if status is None or not status.record_exists:
+        return False
+    if kind == "proof":
+        return status.proof_file_exists
+    if kind == "original":
+        return status.original_file_exists and (status.state or "").upper() == "READY"
+    return False
 
 
 def upload_bib_tags(

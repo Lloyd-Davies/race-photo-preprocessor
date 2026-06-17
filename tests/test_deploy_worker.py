@@ -52,14 +52,22 @@ def test_proofs_uploaded_before_originals(
     _seed_event_files(tmp_path, slug, ["img001", "img002"])
 
     monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 1)
-    monkeypatch.setattr(store_api, "get_uploaded_photo_ids", lambda *_: set())
-
     upload_calls: list[tuple[str, str]] = []  # (photo_id, kind)
 
     def fake_upload(_base_url, _token, _event_id, photo_id, kind, _path):
         upload_calls.append((photo_id, kind))
         return {}
 
+    def fake_statuses(_base_url, _token, _event_id, photo_ids=None):
+        if not upload_calls:
+            return {}
+        ids = set(photo_ids or ["img001", "img002"])
+        return {
+            pid: store_api.PhotoUploadStatus(pid, True, True, True, "READY")
+            for pid in ids
+        }
+
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", fake_statuses)
     monkeypatch.setattr(store_api, "upload_photo", fake_upload)
 
     worker = DeployWorker(upload_originals=True, upload_proofs=True, upload_bibs=False)
@@ -92,15 +100,22 @@ def test_already_uploaded_photos_skipped(
     _seed_event_files(tmp_path, slug, ["img001", "img002", "img003"])
 
     monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 2)
-    # img001 and img002 are already on the server
-    monkeypatch.setattr(store_api, "get_uploaded_photo_ids", lambda *_: {"img001", "img002"})
-
     upload_calls: list[str] = []
 
     def fake_upload(_base, _tok, _eid, photo_id, kind, _path):
         upload_calls.append(photo_id)
         return {}
 
+    def fake_statuses(_base_url, _token, _event_id, photo_ids=None):
+        ids = set(photo_ids or ["img001", "img002"])
+        if upload_calls:
+            ids.update(upload_calls)
+        return {
+            pid: store_api.PhotoUploadStatus(pid, True, True, True, "READY")
+            for pid in ids
+        }
+
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", fake_statuses)
     monkeypatch.setattr(store_api, "upload_photo", fake_upload)
 
     worker = DeployWorker(upload_originals=True, upload_proofs=True, upload_bibs=False)
@@ -194,7 +209,7 @@ def test_deploy_worker_nothing_to_upload_aborts(
     """Worker emits finished(False, ...) when no files to upload exist."""
     _patch_cfg(monkeypatch, tmp_path, "empty-event")
     monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 5)
-    monkeypatch.setattr(store_api, "get_uploaded_photo_ids", lambda *_: set())
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", lambda *_args, **_kwargs: {})
 
     # No files on disk → nothing to upload
     worker = DeployWorker(upload_originals=True, upload_proofs=True, upload_bibs=False)
@@ -207,3 +222,154 @@ def test_deploy_worker_nothing_to_upload_aborts(
     success, message = blocker.args
     assert not success
     assert "nothing" in message.lower()
+
+
+def test_deploy_worker_preflight_status_failure_aborts(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    _patch_cfg(monkeypatch, tmp_path, "event-preflight")
+    _seed_event_files(tmp_path, "event-preflight", ["img001"])
+
+    monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 9)
+
+    def fail_status(*_args, **_kwargs):
+        raise RuntimeError("status unavailable")
+
+    def fail_upload(*_args, **_kwargs):
+        raise AssertionError("upload_photo should not be called")
+
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", fail_status)
+    monkeypatch.setattr(store_api, "upload_photo", fail_upload)
+
+    worker = DeployWorker(upload_originals=True, upload_proofs=True, upload_bibs=False)
+
+    with qtbot.waitSignal(worker.finished, timeout=5_000) as blocker:
+        worker.start()
+
+    _wait_thread_stopped(worker)
+
+    success, message = blocker.args
+    assert not success
+    assert "status" in message.lower()
+    assert "aborted" in message.lower()
+
+
+def test_deploy_worker_recovers_upload_error_when_status_confirms_kind(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    slug = "event-recover"
+    _patch_cfg(monkeypatch, tmp_path, slug)
+    _make_jpeg(tmp_path / "originals" / slug / "img001.jpg")
+
+    monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 10)
+    status_calls = {"n": 0}
+
+    def fake_statuses(_base_url, _token, _event_id, photo_ids=None):
+        status_calls["n"] += 1
+        ids = set(photo_ids or [])
+        if status_calls["n"] == 1:
+            return {}
+        return {
+            pid: store_api.PhotoUploadStatus(pid, True, False, True, "READY")
+            for pid in ids
+        }
+
+    def fake_upload(*_args, **_kwargs):
+        raise RuntimeError("server said bad request")
+
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", fake_statuses)
+    monkeypatch.setattr(store_api, "upload_photo", fake_upload)
+
+    worker = DeployWorker(upload_originals=True, upload_proofs=False, upload_bibs=False)
+
+    with qtbot.waitSignal(worker.finished, timeout=5_000) as blocker:
+        worker.start()
+
+    _wait_thread_stopped(worker)
+
+    success, message = blocker.args
+    assert success
+    assert "verification passed" in message.lower()
+
+
+def test_deploy_worker_verify_reports_missing_files(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    slug = "event-verify"
+    _patch_cfg(monkeypatch, tmp_path, slug)
+    _seed_event_files(tmp_path, slug, ["img001", "img002"])
+
+    monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 11)
+
+    def fake_statuses(_base_url, _token, _event_id, photo_ids=None):
+        ids = set(photo_ids or ["img001"])
+        return {
+            "img001": store_api.PhotoUploadStatus("img001", True, True, True, "READY")
+        } if "img001" in ids else {}
+
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", fake_statuses)
+
+    worker = DeployWorker(upload_originals=True, upload_proofs=True, upload_bibs=False, operation="verify")
+
+    with qtbot.waitSignal(worker.finished, timeout=5_000) as blocker:
+        worker.start()
+
+    _wait_thread_stopped(worker)
+
+    success, message = blocker.args
+    assert not success
+    assert "missing proof" in message.lower()
+    assert "missing original" in message.lower()
+
+
+def test_deploy_worker_upload_missing_uploads_only_missing_paths(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    slug = "event-missing"
+    _patch_cfg(monkeypatch, tmp_path, slug)
+    _seed_event_files(tmp_path, slug, ["img001", "img002"])
+    proof_missing = tmp_path / "proofs" / slug / "img001.jpg"
+    original_missing = tmp_path / "originals" / slug / "img002.jpg"
+
+    monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 12)
+    uploaded: list[tuple[str, str]] = []
+
+    def fake_upload(_base_url, _token, _event_id, photo_id, kind, _path):
+        uploaded.append((photo_id, kind))
+        return {}
+
+    def fake_statuses(_base_url, _token, _event_id, photo_ids=None):
+        ids = set(photo_ids or ["img001", "img002"])
+        return {
+            pid: store_api.PhotoUploadStatus(pid, True, True, True, "READY")
+            for pid in ids
+        }
+
+    monkeypatch.setattr(store_api, "upload_photo", fake_upload)
+    monkeypatch.setattr(store_api, "get_photo_upload_statuses", fake_statuses)
+
+    worker = DeployWorker(
+        upload_originals=True,
+        upload_proofs=True,
+        upload_bibs=False,
+        operation="upload_missing",
+        missing_proofs=[proof_missing],
+        missing_originals=[original_missing],
+    )
+
+    with qtbot.waitSignal(worker.finished, timeout=5_000) as blocker:
+        worker.start()
+
+    _wait_thread_stopped(worker)
+
+    success, _message = blocker.args
+    assert success
+    assert set(uploaded) == {("img001", "proof"), ("img002", "original")}

@@ -8,8 +8,10 @@ from preprocessor.store_api import (
     _user_error,
     find_event_id_by_slug,
     get_uploaded_photo_ids,
+    get_photo_upload_statuses,
     list_admin_events,
     list_events,
+    upload_status_has_kind,
     upload_photo,
     upload_bib_tags,
 )
@@ -262,6 +264,47 @@ def test_get_uploaded_photo_ids_returns_empty_on_connect_error() -> None:
         httpx.Client = original  # type: ignore[assignment]
 
     assert ids == set()
+
+
+def test_get_photo_upload_statuses() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/admin/login":
+            return httpx.Response(200, json={"access_token": "acc", "refresh_token": "ref"})
+        assert request.url.path == "/api/admin/events/42/photos/upload_status"
+        assert request.url.params.get_list("photo_ids") == ["img001", "img002"]
+        return httpx.Response(
+            200,
+            json={
+                "photos": [
+                    {
+                        "photo_id": "img001",
+                        "record_exists": True,
+                        "proof_file_exists": True,
+                        "original_file_exists": True,
+                        "state": "READY",
+                    },
+                    {
+                        "photo_id": "img002",
+                        "record_exists": True,
+                        "proof_file_exists": True,
+                        "original_file_exists": False,
+                        "state": "MISSING",
+                    },
+                ]
+            },
+        )
+
+    original = httpx.Client
+    httpx.Client = _mock_client(handler)  # type: ignore[assignment]
+    try:
+        statuses = get_photo_upload_statuses("http://local", "tok", 42, ["img001", "img002"])
+    finally:
+        httpx.Client = original  # type: ignore[assignment]
+
+    assert upload_status_has_kind(statuses["img001"], "proof") is True
+    assert upload_status_has_kind(statuses["img001"], "original") is True
+    assert upload_status_has_kind(statuses["img002"], "proof") is True
+    assert upload_status_has_kind(statuses["img002"], "original") is False
 
 
 def test_list_admin_events_uses_refresh_after_unauthorised() -> None:

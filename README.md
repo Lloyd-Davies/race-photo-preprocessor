@@ -108,8 +108,8 @@ For `event_slug = bmc-indoors` and `output_root = D:/photos`:
 
 GitHub Actions workflows are included:
 
-- `.github/workflows/build-exe.yml`
-  - builds Windows executable artifacts for CI runs
+- `.github/workflows/ci.yml`
+  - runs desktop tests on pushes and pull requests
 - `.github/workflows/release.yml`
   - on tag pushes (`v*`), builds and publishes Release assets:
     - `race-photo-preprocessor-windows.exe`
@@ -119,3 +119,28 @@ GitHub Actions workflows are included:
 
 - Current release tag: `v0.1.0`
 - Release title format: `Race Photo Pre-Processor vX.Y.Z`
+
+## Collaboration setup (Windows)
+
+Use this repo's independent Python 3.11 environment:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1
+powershell -ExecutionPolicy Bypass -File scripts/check.ps1
+powershell -ExecutionPolicy Bypass -File scripts/run.ps1 -Local
+```
+
+Pass `-PythonExe C:\path\to\python.exe` to setup if the Python launcher is unavailable.
+Setup uses `.venv-dev` and leaves the existing `.venv` intact. Normal `scripts/run.ps1`
+uses your operator settings; `-Local` uses a separate settings profile, loopback port
+18081, local-only credentials and `.localdata/synthetic-output`. Do not process real
+photos in local mode. The external `C:\GitHub\run-preprocessor.bat` is legacy and
+is no longer required; repo-owned commands never fall back to the server environment.
+
+Keep the server in sibling `race-photo-store`. Start its isolated stack with
+`scripts/local.ps1`, then run its `scripts/local-smoke.py` using this repo's
+`.venv-dev/Scripts/python.exe`. The smoke covers interrupted transfers, verification,
+upload-missing, repeat upload, bib tags and customer delivery with synthetic data.
+
+Cross-link paired PRs and the Notion task. No repo consolidation or production
+deployment is performed by this setup.

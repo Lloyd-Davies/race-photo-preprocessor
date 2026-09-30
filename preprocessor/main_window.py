@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings
+from PySide6.QtCore import Qt
+from preprocessor import config as cfg
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -374,5 +375,5 @@ class MainWindow(QMainWindow):
         from preprocessor.app import get_stylesheet
         self._dark_mode = not self._dark_mode
         QApplication.instance().setStyleSheet(get_stylesheet(self._dark_mode))  # type: ignore[union-attr]
-        QSettings("RacePhotoStore", "Preprocessor").setValue("ui/dark_mode", self._dark_mode)
+        cfg._s().setValue("ui/dark_mode", self._dark_mode)
         self.sidebar.update_theme_button(self._dark_mode)

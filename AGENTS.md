@@ -11,7 +11,7 @@ The sibling `race-photo-store` owns the API, schema, storage and web deployment.
   operator settings or upload real photos in automated tests.
 - Preserve the shared HTTP contract documented in Notion. Run the server's
   `scripts/local-smoke.py` with this repo's Python after uploader/API changes.
-- New branches use `codex/`; make focused PRs to dev and cross-link server PRs.
+- New branches use descriptive `feat/`, `fix/` or `chore/` names; never include agent names; make focused PRs to dev and cross-link server PRs.
 - Always use the existing Conventional Commit style: feat(scope), fix(scope),
   test(scope) or chore(scope), followed by a colon and a concise description.
 - Record Notion card, commits, tests and unresolved compatibility issues at handoff.

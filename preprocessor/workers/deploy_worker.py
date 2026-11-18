@@ -159,9 +159,6 @@ class DeployWorker(QThread):
         self._emit_log("Checking server upload status...")
         all_statuses = self._server_statuses(base_url, token, event_id)
         statuses = dict(all_statuses)
-        missing_status_ids = sorted(local_ids - set(statuses))
-        if missing_status_ids:
-            statuses.update(self._server_statuses(base_url, token, event_id, missing_status_ids))
 
         proof_by_id = {p.stem: p for p in selected_proofs}
         original_by_id = {p.stem: p for p in selected_originals}

@@ -219,3 +219,22 @@ def test_older_server_is_rejected_before_any_upload(qtbot, tmp_path, monkeypatch
     worker.finished.connect(lambda *args: finished.append(args))
     worker.run()
     assert finished and not finished[-1][0] and 'Update server' in finished[-1][1]
+
+
+def test_large_missing_inventory_does_not_build_an_oversized_query(qtbot, tmp_path, monkeypatch):
+    paths = [tmp_path / f'synthetic-{index}.jpg' for index in range(1000)]
+    for path in paths:
+        path.write_bytes(b'synthetic')
+    queries, batches = [], []
+    def inventory(base, token, event, photo_ids=None):
+        queries.append(photo_ids)
+        return {}
+    def verify(base, token, event, items):
+        batches.append(items)
+        return ['missing'] * len(items)
+    monkeypatch.setattr(store_api, 'get_photo_upload_statuses', inventory)
+    monkeypatch.setattr(store_api, 'verify_photos', verify)
+    result = DeployWorker()._verify('http://synthetic', 'synthetic', 1, paths, [])
+    assert len(result.missing_originals) == 1000
+    assert queries == [None]
+    assert len(batches) == 1 and len(batches[0]) == 1

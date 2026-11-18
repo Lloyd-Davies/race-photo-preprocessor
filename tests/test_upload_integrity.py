@@ -117,7 +117,7 @@ def test_verification_is_bounded_and_separates_corruption(qtbot, tmp_path, monke
         path = tmp_path / f'synthetic-{number}.jpg'
         path.write_bytes(b'synthetic')
         paths.append(path)
-    monkeypatch.setattr(store_api, 'get_photo_upload_statuses', lambda *args: {})
+    monkeypatch.setattr(store_api, 'get_photo_upload_statuses', lambda *args: {p.stem: store_api.PhotoUploadStatus(p.stem, True, True, True, 'READY') for p in paths})
     active = maximum = 0
     lock = threading.Lock()
     def verify(*args):
@@ -130,6 +130,7 @@ def test_verification_is_bounded_and_separates_corruption(qtbot, tmp_path, monke
             active -= 1
         return 'mismatched'
     monkeypatch.setattr(store_api, 'verify_photo', verify)
+    monkeypatch.setattr(store_api, 'verify_photos', lambda base, token, event, items: [verify(base, token, event, kind, path, expected) for kind, path, expected in items])
     result = DeployWorker()._verify('http://synthetic', 'synthetic', 1, paths, [])
     assert maximum <= 2
     assert result.mismatched_originals == paths
@@ -146,7 +147,7 @@ def test_normal_upload_does_not_silently_replace_mismatched_files(qtbot, tmp_pat
         monkeypatch.setattr(cfg, name, lambda value=value: value)
     monkeypatch.setattr(store_api, 'find_event_id_by_slug', lambda *args: 1)
     monkeypatch.setattr(store_api, 'get_photo_upload_statuses', lambda *args: {})
-    monkeypatch.setattr(store_api, 'verify_photo', lambda *args: 'mismatched')
+    monkeypatch.setattr(store_api, 'verify_photos', lambda base, token, event, items: ['mismatched'] * len(items))
     monkeypatch.setattr(store_api, 'upload_photo', lambda *args: pytest.fail('Mismatched content overwritten'))
     worker = DeployWorker(upload_bibs=False)
     finished = []
@@ -178,3 +179,43 @@ def test_transient_repair_retries_remain_bounded(qtbot, tmp_path, monkeypatch, o
     with pytest.raises(httpx.ReadTimeout):
         worker._upload_one_with_recovery(path, 'original', 'http://synthetic', 'synthetic', 1)
     assert len(calls) == 3
+
+
+def test_batch_verification_preserves_identity_and_limits(tmp_path, monkeypatch):
+    import json
+    path = tmp_path / 'synthetic.jpg'
+    path.write_bytes(b'synthetic')
+    items = [('original', path, fingerprint(path))]
+    def handle(request):
+        if request.url.path.endswith('/login'):
+            return httpx.Response(200, json={'access_token': 'synthetic-session'})
+        rows = json.loads(request.content)['photos']
+        assert len(rows) <= 10
+        return httpx.Response(200, json={'photos': [dict(photo_id=row['photo_id'], kind=row['kind'], status='matching') for row in rows]})
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(store_api, '_get_thread_client', lambda **kw: client)
+        store_api._clear_thread_auth_cache_for_tests()
+        assert store_api.verify_photos('http://synthetic', 'synthetic', 1, items) == ['matching']
+        with pytest.raises(ValueError):
+            store_api.verify_photos('http://synthetic', 'synthetic', 1, items * 11)
+
+
+def test_older_server_is_rejected_before_any_upload(qtbot, tmp_path, monkeypatch):
+    import preprocessor.config as cfg
+    path = tmp_path / 'originals' / 'synthetic' / 'synthetic.jpg'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'synthetic')
+    for name, value in {'get_store_url': 'http://synthetic', 'get_admin_credential': 'synthetic',
+                        'get_event_slug': 'synthetic', 'get_output_root': str(tmp_path)}.items():
+        monkeypatch.setattr(cfg, name, lambda value=value: value)
+    monkeypatch.setattr(store_api, 'find_event_id_by_slug', lambda *args: 1)
+    monkeypatch.setattr(store_api, 'get_photo_upload_statuses', lambda *args: {})
+    def unsupported(*args):
+        raise store_api.ChecksumUnsupported('Update server for checksum verification')
+    monkeypatch.setattr(store_api, 'verify_photos', unsupported)
+    monkeypatch.setattr(store_api, 'upload_photo', lambda *args: pytest.fail('Upload sent to unsupported server'))
+    finished = []
+    worker = DeployWorker(upload_bibs=False)
+    worker.finished.connect(lambda *args: finished.append(args))
+    worker.run()
+    assert finished and not finished[-1][0] and 'Update server' in finished[-1][1]

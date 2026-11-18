@@ -19,6 +19,7 @@ def _checksum_transport_for_existing_worker_tests(monkeypatch):
         statuses = store_api.get_photo_upload_statuses(base, token, event)
         return 'matching' if store_api.upload_status_has_kind(statuses.get(path.stem), kind) else 'missing'
     monkeypatch.setattr(store_api, 'verify_photo', verify)
+    monkeypatch.setattr(store_api, 'verify_photos', lambda base, token, event, items: [verify(base, token, event, kind, path, expected) for kind, path, expected in items])
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

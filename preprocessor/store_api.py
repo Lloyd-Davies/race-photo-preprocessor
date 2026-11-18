@@ -577,3 +577,27 @@ def operation_session(cancelled=lambda: False):
             _OPERATION_AUTH.clear()
             _OPERATION_ACTIVE = False
             _OPERATION_CANCELLED = lambda: False
+
+
+def verify_photos(base_url, token, event_id, items):
+    if not 1 <= len(items) <= 10:
+        raise ValueError('Verification batches contain 1 to 10 files')
+    client = _get_thread_client(timeout=120.0)
+    ctx = _authenticate(client, base_url, token, use_thread_cache=True)
+    payload = [{'photo_id': path.stem, 'kind': kind, 'expected_size': expected[0],
+                'expected_sha256': expected[1]} for kind, path, expected in items]
+    try:
+        response = _request_authed(client, base_url, ctx, 'POST',
+            f'/api/admin/events/{event_id}/photos/verify-batch', json={'photos': payload})
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (404, 405):
+            raise ChecksumUnsupported('This server cannot verify checksums. Update the server before using this uploader.') from exc
+        raise
+    rows = response.json().get('photos', [])
+    if len(rows) != len(items):
+        raise RuntimeError('Incomplete checksum verification response')
+    for requested, row in zip(payload, rows):
+        if (row.get('photo_id') != requested['photo_id'] or row.get('kind') != requested['kind']
+                or row.get('status') not in {'matching', 'missing', 'mismatched', 'unavailable'}):
+            raise RuntimeError('Invalid checksum verification response')
+    return [row['status'] for row in rows]

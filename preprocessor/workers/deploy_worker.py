@@ -169,35 +169,49 @@ class DeployWorker(QThread):
         result.checked_originals = len(original_by_id)
 
         selected = [('proof', p) for p in selected_proofs] + [('original', p) for p in selected_originals]
-        def verify_one(item):
-            if self._stop:
-                raise RuntimeError('Cancelled by user')
-            kind, path = item
-            self.progress.emit(0, len(selected), 'Hashing and verifying photos')
-            expected = store_api.fingerprint(path, cancelled=lambda: self._stop)
+        def verify_batch(batch):
+            items = []
+            for kind, path in batch:
+                if self._stop:
+                    raise RuntimeError('Cancelled by user')
+                self.progress.emit(0, len(selected), 'Hashing and verifying photos')
+                items.append((kind, path, store_api.fingerprint(path, cancelled=lambda: self._stop)))
             try:
-                status = store_api.verify_photo(base_url, token, event_id, kind, path, expected)
+                statuses = store_api.verify_photos(base_url, token, event_id, items)
             except store_api.ChecksumUnsupported:
                 raise
             except (httpx.TransportError, httpx.HTTPStatusError):
-                status = 'unavailable'
-            return kind, path, status
-        # Bounded submissions keep cancellation responsive for large events.
+                statuses = ['unavailable'] * len(items)
+            return [(kind, path, status) for (kind, path, _), status in zip(items, statuses)]
+        present_ids = {photo_id for photo_id, row in statuses.items() if row.record_exists}
+        to_check = [(kind, path) for kind, path in selected if path.stem in present_ids]
+        known_missing = [(kind, path) for kind, path in selected if path.stem not in present_ids]
+        # Missing DB records cannot be complete; still probe capability before first upload.
+        if not to_check and known_missing:
+            to_check.append(known_missing.pop(0))
+        for kind, path in known_missing:
+            getattr(result, f'missing_{kind}s').append(path)
+            result.local_without_record.append(path.stem)
+        batches = [to_check[i:i + 10] for i in range(0, len(to_check), 10)]
+        checked = len(known_missing)
+        # Ten files/request, at most two requests; server streams each batch serially.
         with ThreadPoolExecutor(max_workers=2) as pool:
-            for offset in range(0, len(selected), 2):
+            for offset in range(0, len(batches), 2):
                 if self._stop:
                     raise RuntimeError('Cancelled by user')
-                for kind, path, status in pool.map(verify_one, selected[offset:offset + 2]):
-                    if status == 'missing':
-                        getattr(result, f'missing_{kind}s').append(path)
-                    elif status == 'mismatched':
-                        getattr(result, f'mismatched_{kind}s').append(path)
-                    elif status == 'unavailable':
-                        result.unavailable.append(path)
-                    record = statuses.get(path.stem)
-                    if record is None or not record.record_exists:
-                        result.local_without_record.append(path.stem)
-                self.progress.emit(min(offset + 2, len(selected)), len(selected), 'Verifying checksums')
+                for rows in pool.map(verify_batch, batches[offset:offset + 2]):
+                    for kind, path, status in rows:
+                        if status == 'missing':
+                            getattr(result, f'missing_{kind}s').append(path)
+                        elif status == 'mismatched':
+                            getattr(result, f'mismatched_{kind}s').append(path)
+                        elif status == 'unavailable':
+                            result.unavailable.append(path)
+                        record = statuses.get(path.stem)
+                        if record is None or not record.record_exists:
+                            result.local_without_record.append(path.stem)
+                        checked += 1
+                    self.progress.emit(checked, len(selected), 'Verifying checksums')
 
         local_ids_all = {p.stem for p in local_originals} | {p.stem for p in local_proofs}
         result.server_without_local = sorted(set(all_statuses) - local_ids_all)
@@ -376,6 +390,11 @@ class DeployWorker(QThread):
             return
 
         if self._operation == "upload_missing":
+            for kind, paths in (('proof', self._missing_proofs), ('original', self._missing_originals)):
+                expected_parent = (root / f'{kind}s' / slug).resolve()
+                if any(path.resolve().parent != expected_parent for path in paths):
+                    self.finished.emit(False, 'Verify the current event again before repairing selected files.')
+                    return
             proofs = [p for p in self._missing_proofs if self._upload_proofs and p.exists()]
             originals = [p for p in self._missing_originals if self._upload_originals and p.exists()]
             total = len(proofs) + len(originals)

@@ -238,3 +238,13 @@ def test_large_missing_inventory_does_not_build_an_oversized_query(qtbot, tmp_pa
     assert len(result.missing_originals) == 1000
     assert queries == [None]
     assert len(batches) == 1 and len(batches[0]) == 1
+
+
+def test_cache_write_failure_does_not_block_readable_photo(tmp_path, monkeypatch):
+    import preprocessor.upload_manifest as manifest
+    path = tmp_path / 'synthetic.jpg'
+    path.write_bytes(b'synthetic')
+    def locked(*args):
+        raise PermissionError('Synthetic Windows cache lock')
+    monkeypatch.setattr(manifest.os, 'replace', locked)
+    assert fingerprint(path) == (9, hashlib.sha256(b'synthetic').hexdigest())

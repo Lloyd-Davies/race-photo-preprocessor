@@ -52,6 +52,13 @@ def fingerprint(path: Path, cancelled=lambda: False) -> tuple[int, str]:
         try:
             temporary.write_text(json.dumps(entries), encoding='utf-8')
             os.replace(temporary, manifest)
+        except OSError:
+            # The manifest is an optimization; readable photos still upload when
+            # the output folder is read-only or Windows temporarily locks the cache.
+            pass
         finally:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
     return stat.st_size, checksum

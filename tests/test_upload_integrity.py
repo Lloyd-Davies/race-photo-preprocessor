@@ -248,3 +248,19 @@ def test_cache_write_failure_does_not_block_readable_photo(tmp_path, monkeypatch
         raise PermissionError('Synthetic Windows cache lock')
     monkeypatch.setattr(manifest.os, 'replace', locked)
     assert fingerprint(path) == (9, hashlib.sha256(b'synthetic').hexdigest())
+
+
+def test_selected_upload_does_not_require_unselected_server_files(qtbot, tmp_path, monkeypatch):
+    from preprocessor.workers.deploy_worker import VerificationResult
+    path = tmp_path / 'synthetic.jpg'
+    path.write_bytes(b'synthetic')
+    worker = DeployWorker(upload_bibs=False)
+    monkeypatch.setattr(worker, '_resolve_context', lambda: ('http://synthetic', 'synthetic', 'synthetic', tmp_path, 1))
+    monkeypatch.setattr(worker, '_local_files', lambda *args: ([path], [], tmp_path / 'absent.csv'))
+    result = VerificationResult(checked_originals=1, server_without_local=['other-synthetic'])
+    monkeypatch.setattr(worker, '_verify', lambda *args: result)
+    finished = []
+    worker.finished.connect(lambda *args: finished.append(args))
+    worker.run()
+    assert result.problem_count == 1 and result.selected_problem_count == 0
+    assert finished[-1][0]

@@ -39,14 +39,18 @@ class VerificationResult:
         return len(self.missing_proofs) + len(self.missing_originals)
 
     @property
-    def problem_count(self) -> int:
+    def selected_problem_count(self) -> int:
         return (
             self.missing_upload_count
             + len(self.local_without_record)
-            + len(self.server_without_local)
             + len(self.mismatched_proofs) + len(self.mismatched_originals)
             + len(self.unavailable)
         )
+
+
+    @property
+    def problem_count(self) -> int:
+        return self.selected_problem_count + len(self.server_without_local)
 
 
 class DeployWorker(QThread):
@@ -409,7 +413,7 @@ class DeployWorker(QThread):
                 self.finished.emit(False, f"Upload missing finished, but verification failed - {store_api._user_error(exc)}")
                 return
             self.progress.emit(total, total, "Done")
-            if errors or verification.problem_count:
+            if errors or verification.selected_problem_count:
                 self.finished.emit(False, f"Upload missing completed with {errors} error(s); verification still found missing files.")
             else:
                 self.finished.emit(True, "Upload missing complete - verification passed.")
@@ -465,8 +469,8 @@ class DeployWorker(QThread):
             return
 
         if total == 1:
-            self.finished.emit(initial.problem_count == 0,
-                               'Verification passed - no photo uploads required.' if initial.problem_count == 0
+            self.finished.emit(initial.selected_problem_count == 0,
+                               'Verification passed - no photo uploads required.' if initial.selected_problem_count == 0
                                else self._verification_message(initial))
             return
 
@@ -507,7 +511,7 @@ class DeployWorker(QThread):
         self.progress.emit(total, total, "Done")
         if errors:
             self.finished.emit(False, f"Completed with {errors} error(s) - see log above.")
-        elif verification.problem_count:
+        elif verification.selected_problem_count:
             self.finished.emit(False, "Upload completed, but verification found missing selected files.")
         else:
             self.finished.emit(True, f"Upload complete - verification passed for {total - 1} upload step(s).")

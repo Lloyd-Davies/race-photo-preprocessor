@@ -11,6 +11,16 @@ import preprocessor.store_api as store_api
 from preprocessor.workers.deploy_worker import DeployWorker
 
 
+@pytest.fixture(autouse=True)
+def _checksum_transport_for_existing_worker_tests(monkeypatch):
+    # These tests exercise worker ordering/resume using fake server records.
+    # Dedicated integrity tests cover the real checksum transport and corruption.
+    def verify(base, token, event, kind, path, expected):
+        statuses = store_api.get_photo_upload_statuses(base, token, event)
+        return 'matching' if store_api.upload_status_has_kind(statuses.get(path.stem), kind) else 'missing'
+    monkeypatch.setattr(store_api, 'verify_photo', verify)
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _make_jpeg(path: Path) -> None:
@@ -266,12 +276,11 @@ def test_deploy_worker_recovers_upload_error_when_status_confirms_kind(
     _make_jpeg(tmp_path / "originals" / slug / "img001.jpg")
 
     monkeypatch.setattr(store_api, "find_event_id_by_slug", lambda *_: 10)
-    status_calls = {"n": 0}
+    accepted = {"value": False}
 
     def fake_statuses(_base_url, _token, _event_id, photo_ids=None):
-        status_calls["n"] += 1
-        ids = set(photo_ids or [])
-        if status_calls["n"] == 1:
+        ids = set(photo_ids or ["img001"])
+        if not accepted["value"]:
             return {}
         return {
             pid: store_api.PhotoUploadStatus(pid, True, False, True, "READY")
@@ -279,7 +288,9 @@ def test_deploy_worker_recovers_upload_error_when_status_confirms_kind(
         }
 
     def fake_upload(*_args, **_kwargs):
-        raise RuntimeError("server said bad request")
+        import httpx
+        accepted["value"] = True
+        raise httpx.ReadTimeout("Response lost after accepted upload")
 
     monkeypatch.setattr(store_api, "get_photo_upload_statuses", fake_statuses)
     monkeypatch.setattr(store_api, "upload_photo", fake_upload)

@@ -116,7 +116,7 @@ class DeployTab(QWidget):
         self._check_btn.setProperty("secondary", True)
         self._check_btn.clicked.connect(self._on_check_server)
 
-        self._upload_missing_btn = QPushButton("Upload missing")
+        self._upload_missing_btn = QPushButton("Repair missing / mismatched")
         self._upload_missing_btn.setProperty("secondary", True)
         self._upload_missing_btn.setEnabled(False)
         self._upload_missing_btn.clicked.connect(self._on_upload_missing)
@@ -221,13 +221,13 @@ class DeployTab(QWidget):
         self._start_worker(operation="verify")
 
     def _on_upload_missing(self) -> None:
-        if not self._last_verification or self._last_verification.missing_upload_count == 0:
-            self._append_log("No missing files from the last verification.")
+        if not self._last_verification or (self._last_verification.missing_upload_count + len(self._last_verification.mismatched_proofs) + len(self._last_verification.mismatched_originals)) == 0:
+            self._append_log("No missing or mismatched files from the last verification.")
             return
         self._start_worker(
             operation="upload_missing",
-            missing_proofs=self._last_verification.missing_proofs,
-            missing_originals=self._last_verification.missing_originals,
+            missing_proofs=self._last_verification.missing_proofs + self._last_verification.mismatched_proofs,
+            missing_originals=self._last_verification.missing_originals + self._last_verification.mismatched_originals,
         )
 
     def _start_worker(
@@ -293,7 +293,7 @@ class DeployTab(QWidget):
 
     def _update_upload_missing_enabled(self) -> None:
         result = self._last_verification
-        has_missing = bool(result and result.missing_upload_count)
+        has_missing = bool(result and (result.missing_upload_count + len(result.mismatched_proofs) + len(result.mismatched_originals)))
         self._upload_missing_btn.setEnabled(
             has_missing
             and self._worker is None

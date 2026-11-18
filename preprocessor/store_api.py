@@ -129,6 +129,16 @@ def _authenticate(
     *,
     use_thread_cache: bool = False,
 ) -> _AuthContext:
+    with _OPERATION_LOCK:
+        if _OPERATION_ACTIVE and not getattr(_OPERATION_LOGIN, 'busy', False):
+            key = _thread_auth_key(base_url, credential)
+            if key not in _OPERATION_AUTH:
+                _OPERATION_LOGIN.busy = True
+                try:
+                    _OPERATION_AUTH[key] = _authenticate(client, base_url, credential)
+                finally:
+                    _OPERATION_LOGIN.busy = False
+            return _OPERATION_AUTH[key]
     if use_thread_cache:
         cached = _thread_auth_get(base_url, credential)
         if cached is not None:
@@ -140,6 +150,13 @@ def _authenticate(
         json={"admin_token": credential},
         headers={"Content-Type": "application/json"},
     )
+
+    for attempt in range(_RATE_LIMIT_MAX_RETRIES):
+        if login.status_code != 429:
+            break
+        _sleep_retry(min(30.0, _retry_after_seconds(login, attempt)))
+        login = client.post(f"{_base(base_url)}/api/admin/login",
+                            json={"admin_token": credential})
 
     # Backward-compat fallback for older server deployments.
     if login.status_code == 404:
@@ -217,14 +234,17 @@ def _request_authed(
 
         if resp.status_code == 401 and ctx.mode == "session" and not retried_auth:
             retried_auth = True
-            if _refresh_session(client, base_url, ctx):
-                continue
+            with _OPERATION_LOCK:
+                if headers.get('Authorization') != _auth_headers(ctx).get('Authorization'):
+                    continue
+                if _refresh_session(client, base_url, ctx):
+                    continue
             _thread_auth_clear(base_url, ctx.credential)
 
         if resp.status_code == 429 and retry_429 < _RATE_LIMIT_MAX_RETRIES:
             delay = _retry_after_seconds(resp, retry_429)
             retry_429 += 1
-            time.sleep(delay)
+            _sleep_retry(min(30.0, delay))
             continue
 
         resp.raise_for_status()
@@ -487,8 +507,73 @@ def upload_photo(
             "POST",
             f"/api/admin/events/{event_id}/photos",
             include_content_type=False,
-            data={"photo_id": photo_id, "kind": kind},
+            data={"photo_id": photo_id, "kind": kind,
+                  "expected_size": str(fingerprint(file_path)[0]),
+                  "expected_sha256": fingerprint(file_path)[1]},
             files={"file": (file_path.name, fh, "image/jpeg")},
         )
         resp_data = resp.json()
     return resp_data if isinstance(resp_data, dict) else {}
+
+
+class ChecksumUnsupported(RuntimeError):
+    pass
+
+
+def verify_photo(base_url: str, token: str, event_id: int, kind: str,
+                 path: Path, expected: tuple[int, str]) -> str:
+    client = _get_thread_client(timeout=120.0)
+    ctx = _authenticate(client, base_url, token, use_thread_cache=True)
+    try:
+        response = _request_authed(client, base_url, ctx, 'POST',
+            f'/api/admin/events/{event_id}/photos/verify', json={
+                'photo_id': path.stem, 'kind': kind, 'expected_size': expected[0],
+                'expected_sha256': expected[1]})
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (404, 405):
+            raise ChecksumUnsupported('This server cannot verify checksums. Update the server before using this uploader.') from exc
+        raise
+    status = response.json().get('status')
+    if status not in {'matching', 'missing', 'mismatched', 'unavailable'}:
+        raise RuntimeError('Server returned an invalid checksum verification result')
+    return status
+
+
+from preprocessor.upload_manifest import fingerprint
+
+from contextlib import contextmanager
+_OPERATION_LOCK = threading.RLock()
+_OPERATION_AUTH = {}
+_OPERATION_LOGIN = threading.local()
+_OPERATION_ACTIVE = False
+_OPERATION_CANCELLED = lambda: False
+
+
+def _sleep_retry(delay):
+    if not _OPERATION_ACTIVE:
+        time.sleep(delay)
+        return
+    while delay > 0:
+        if _OPERATION_CANCELLED():
+            raise RuntimeError('Cancelled by user')
+        step = min(0.1, delay)
+        time.sleep(step)
+        delay -= step
+
+
+@contextmanager
+def operation_session(cancelled=lambda: False):
+    global _OPERATION_ACTIVE, _OPERATION_CANCELLED
+    with _OPERATION_LOCK:
+        if _OPERATION_ACTIVE:
+            raise RuntimeError('Another upload operation is already running')
+        _OPERATION_ACTIVE = True
+        _OPERATION_CANCELLED = cancelled
+        _OPERATION_AUTH.clear()
+    try:
+        yield
+    finally:
+        with _OPERATION_LOCK:
+            _OPERATION_AUTH.clear()
+            _OPERATION_ACTIVE = False
+            _OPERATION_CANCELLED = lambda: False

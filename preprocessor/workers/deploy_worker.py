@@ -30,6 +30,9 @@ class VerificationResult:
     missing_originals: list[Path] = field(default_factory=list)
     local_without_record: list[str] = field(default_factory=list)
     server_without_local: list[str] = field(default_factory=list)
+    mismatched_proofs: list[Path] = field(default_factory=list)
+    mismatched_originals: list[Path] = field(default_factory=list)
+    unavailable: list[Path] = field(default_factory=list)
 
     @property
     def missing_upload_count(self) -> int:
@@ -41,6 +44,8 @@ class VerificationResult:
             self.missing_upload_count
             + len(self.local_without_record)
             + len(self.server_without_local)
+            + len(self.mismatched_proofs) + len(self.mismatched_originals)
+            + len(self.unavailable)
         )
 
 
@@ -163,19 +168,36 @@ class DeployWorker(QThread):
         result.checked_proofs = len(proof_by_id)
         result.checked_originals = len(original_by_id)
 
-        for photo_id, path in proof_by_id.items():
-            status = statuses.get(photo_id)
-            if not store_api.upload_status_has_kind(status, "proof"):
-                result.missing_proofs.append(path)
-            if status is None or not status.record_exists:
-                result.local_without_record.append(photo_id)
-
-        for photo_id, path in original_by_id.items():
-            status = statuses.get(photo_id)
-            if not store_api.upload_status_has_kind(status, "original"):
-                result.missing_originals.append(path)
-            if status is None or not status.record_exists:
-                result.local_without_record.append(photo_id)
+        selected = [('proof', p) for p in selected_proofs] + [('original', p) for p in selected_originals]
+        def verify_one(item):
+            if self._stop:
+                raise RuntimeError('Cancelled by user')
+            kind, path = item
+            self.progress.emit(0, len(selected), 'Hashing and verifying photos')
+            expected = store_api.fingerprint(path, cancelled=lambda: self._stop)
+            try:
+                status = store_api.verify_photo(base_url, token, event_id, kind, path, expected)
+            except store_api.ChecksumUnsupported:
+                raise
+            except (httpx.TransportError, httpx.HTTPStatusError):
+                status = 'unavailable'
+            return kind, path, status
+        # Bounded submissions keep cancellation responsive for large events.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for offset in range(0, len(selected), 2):
+                if self._stop:
+                    raise RuntimeError('Cancelled by user')
+                for kind, path, status in pool.map(verify_one, selected[offset:offset + 2]):
+                    if status == 'missing':
+                        getattr(result, f'missing_{kind}s').append(path)
+                    elif status == 'mismatched':
+                        getattr(result, f'mismatched_{kind}s').append(path)
+                    elif status == 'unavailable':
+                        result.unavailable.append(path)
+                    record = statuses.get(path.stem)
+                    if record is None or not record.record_exists:
+                        result.local_without_record.append(path.stem)
+                self.progress.emit(min(offset + 2, len(selected)), len(selected), 'Verifying checksums')
 
         local_ids_all = {p.stem for p in local_originals} | {p.stem for p in local_proofs}
         result.server_without_local = sorted(set(all_statuses) - local_ids_all)
@@ -192,8 +214,9 @@ class DeployWorker(QThread):
                 f"{result.checked_originals} original(s)."
             )
         )
+        self._emit_log(f'  Checksum mismatches: {len(result.mismatched_proofs) + len(result.mismatched_originals)}; unavailable: {len(result.unavailable)}')
         if result.problem_count == 0:
-            self._emit_log("  OK - selected local photos are present on the server.")
+            self._emit_log("  OK - selected local photos match server checksums.")
             return
         if result.missing_proofs:
             self._emit_log(f"  Missing proof(s): {self._preview_paths(result.missing_proofs)}")
@@ -220,17 +243,6 @@ class DeployWorker(QThread):
             return code == 429 or code >= 500
         return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
 
-    def _verify_one_uploaded(
-        self,
-        base_url: str,
-        token: str,
-        event_id: int,
-        photo_id: str,
-        kind: str,
-    ) -> bool:
-        statuses = self._server_statuses(base_url, token, event_id, [photo_id])
-        return store_api.upload_status_has_kind(statuses.get(photo_id), kind)
-
     def _upload_one_with_recovery(
         self,
         path: Path,
@@ -239,24 +251,35 @@ class DeployWorker(QThread):
         token: str,
         event_id: int,
     ) -> tuple[str, str]:
-        last_exc: Exception | None = None
+        expected = store_api.fingerprint(path, cancelled=lambda: self._stop)
         for attempt in range(1, _UPLOAD_MAX_ATTEMPTS + 1):
+            if self._stop:
+                raise RuntimeError('Cancelled by user')
             try:
                 store_api.upload_photo(base_url, token, event_id, path.stem, kind, path)
-                return path.stem, "uploaded"
+                return path.stem, 'uploaded'
             except Exception as exc:
-                last_exc = exc
-                if attempt < _UPLOAD_MAX_ATTEMPTS and self._is_transient_upload_error(exc):
-                    time.sleep(_UPLOAD_RETRY_DELAY_SECONDS * attempt)
-                    continue
-                break
-
-        if last_exc is not None and self._verify_one_uploaded(base_url, token, event_id, path.stem, kind):
-            return path.stem, f"recovered after error: {store_api._user_error(last_exc)}"
-
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("Upload failed without an exception.")
+                if not self._is_transient_upload_error(exc):
+                    raise
+                # Resolve ambiguous acceptance before another multipart transfer.
+                try:
+                    status = store_api.verify_photo(base_url, token, event_id, kind, path, expected)
+                except store_api.ChecksumUnsupported:
+                    raise
+                except (httpx.TransportError, httpx.HTTPStatusError):
+                    status = 'unavailable'
+                if status == 'matching':
+                    return path.stem, 'recovered by checksum verification'
+                authorized_repair = (self._operation == 'upload_missing' or
+                                     (self._overwrite_originals if kind == 'original' else self._overwrite_proofs))
+                if status == 'mismatched' and not authorized_repair:
+                    raise RuntimeError('Server content differs; verify and select repair explicitly') from exc
+                if attempt == _UPLOAD_MAX_ATTEMPTS:
+                    raise
+                deadline = time.monotonic() + _UPLOAD_RETRY_DELAY_SECONDS * attempt
+                while not self._stop and time.monotonic() < deadline:
+                    time.sleep(0.05)
+        raise RuntimeError('Cancelled by user')
 
     def _upload_batch(
         self,
@@ -330,6 +353,13 @@ class DeployWorker(QThread):
         return errors, current
 
     def run(self) -> None:
+        try:
+            with store_api.operation_session(cancelled=lambda: self._stop):
+                self._run()
+        except Exception as exc:
+            self.finished.emit(False, store_api._user_error(exc))
+
+    def _run(self) -> None:
         context = self._resolve_context()
         if context is None:
             return
@@ -363,14 +393,19 @@ class DeployWorker(QThread):
                 self.finished.emit(False, f"Upload missing finished, but verification failed - {store_api._user_error(exc)}")
                 return
             self.progress.emit(total, total, "Done")
-            if errors or verification.missing_upload_count:
+            if errors or verification.problem_count:
                 self.finished.emit(False, f"Upload missing completed with {errors} error(s); verification still found missing files.")
             else:
                 self.finished.emit(True, "Upload missing complete - verification passed.")
             return
 
         try:
-            statuses = self._server_statuses(base_url, token, event_id)
+            initial = self._verify(base_url, token, event_id, local_originals, local_proofs)
+            if initial.unavailable:
+                raise RuntimeError('Storage verification unavailable; retry verification before uploading')
+            if ((initial.mismatched_originals and not self._overwrite_originals)
+                    or (initial.mismatched_proofs and not self._overwrite_proofs)):
+                raise RuntimeError('Checksum mismatch: use Verify then explicitly repair selected files')
         except Exception as exc:
             self.finished.emit(
                 False,
@@ -386,12 +421,12 @@ class DeployWorker(QThread):
         if not self._overwrite_originals:
             originals = [
                 p for p in originals
-                if not store_api.upload_status_has_kind(statuses.get(p.stem), "original")
+                if p in initial.missing_originals
             ]
         if not self._overwrite_proofs:
             proofs = [
                 p for p in proofs
-                if not store_api.upload_status_has_kind(statuses.get(p.stem), "proof")
+                if p in initial.missing_proofs
             ]
         skipped = (before_orig - len(originals)) + (before_proof - len(proofs))
         if skipped:
@@ -411,6 +446,12 @@ class DeployWorker(QThread):
             return
         if total == 1 and not bib_rows and not local_originals and not local_proofs:
             self.finished.emit(False, "Nothing to upload - check your selections and output folder.")
+            return
+
+        if total == 1:
+            self.finished.emit(initial.problem_count == 0,
+                               'Verification passed - no photo uploads required.' if initial.problem_count == 0
+                               else self._verification_message(initial))
             return
 
         current = 0
@@ -450,15 +491,17 @@ class DeployWorker(QThread):
         self.progress.emit(total, total, "Done")
         if errors:
             self.finished.emit(False, f"Completed with {errors} error(s) - see log above.")
-        elif verification.missing_upload_count:
+        elif verification.problem_count:
             self.finished.emit(False, "Upload completed, but verification found missing selected files.")
         else:
             self.finished.emit(True, f"Upload complete - verification passed for {total - 1} upload step(s).")
 
     def _verification_message(self, result: VerificationResult) -> str:
         if result.problem_count == 0:
-            return "Verification passed - selected local photos are on the server."
+            return "Verification passed - selected local photos match server checksums."
         return (
+            f'Checksum mismatches: {len(result.mismatched_proofs) + len(result.mismatched_originals)}; '
+            f'unavailable: {len(result.unavailable)}. '
             "Verification found "
             f"{len(result.missing_proofs)} missing proof(s), "
             f"{len(result.missing_originals)} missing original(s), "

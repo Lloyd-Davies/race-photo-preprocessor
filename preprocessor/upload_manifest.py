@@ -24,7 +24,7 @@ def fingerprint(path: Path, cancelled=lambda: False) -> tuple[int, str]:
         cached = entries.get(path.name)
         if isinstance(cached, dict) and cached.get('key') == key:
             checksum = cached.get('sha256', '')
-            if len(checksum) == 64 and all(c in '0123456789abcdef' for c in checksum):
+            if isinstance(checksum, str) and len(checksum) == 64 and all(c in '0123456789abcdef' for c in checksum):
                 return stat.st_size, checksum
     digest = hashlib.sha256()
     with path.open('rb') as stream:

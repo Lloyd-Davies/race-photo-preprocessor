@@ -264,3 +264,14 @@ def test_selected_upload_does_not_require_unselected_server_files(qtbot, tmp_pat
     worker.run()
     assert result.problem_count == 1 and result.selected_problem_count == 0
     assert finished[-1][0]
+
+
+@pytest.mark.parametrize('bad_checksum', [None, 123, [], {}])
+def test_malformed_cached_checksum_is_rehashed(tmp_path, bad_checksum):
+    import json
+    path = tmp_path / 'synthetic.jpg'
+    path.write_bytes(b'synthetic')
+    stat = path.stat()
+    (tmp_path / '.upload-checksums.json').write_text(json.dumps({path.name: {
+        'key': [stat.st_size, stat.st_mtime_ns], 'sha256': bad_checksum}}))
+    assert fingerprint(path) == (9, hashlib.sha256(b'synthetic').hexdigest())

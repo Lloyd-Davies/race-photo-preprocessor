@@ -119,10 +119,11 @@ def test_stop_halts_processing(
     # Use 3 files; stop() after first file_done → expect < 3 results in finished
     paths = [str(p) for p in sorted(photo_folder.glob("*.jpg"))]
 
-    worker = ProcessWorker(paths, _make_config(tmp_path))
+    from PySide6.QtCore import Qt
+    worker = ProcessWorker(paths, _make_config(tmp_path), max_workers=1)
 
     # Stop after the very first file_done signal
-    worker.file_done.connect(lambda _r: worker.stop())
+    worker.file_done.connect(lambda _r: worker.stop(), Qt.ConnectionType.DirectConnection)
 
     with qtbot.waitSignal(worker.finished, timeout=10_000) as blocker:
         worker.start()

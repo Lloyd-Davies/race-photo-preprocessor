@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QSettings
+from preprocessor import config as cfg
 from PySide6.QtWidgets import QApplication
 
 from preprocessor.icons import create_app_icon
@@ -276,7 +276,7 @@ def main() -> None:
     app.setOrganizationName("RacePhotoStore")
     app.setWindowIcon(create_app_icon())
 
-    settings = QSettings("RacePhotoStore", "Preprocessor")
+    settings = cfg._s()
     dark_mode = bool(settings.value("ui/dark_mode", True))
 
     app.setStyleSheet(get_stylesheet(dark_mode))
